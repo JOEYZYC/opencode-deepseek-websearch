@@ -1,8 +1,14 @@
 {
   "name": "opencode-deepseek-websearch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DeepSeek Search provider and Fetch tool for OpenCode",
   "type": "module",
+  "packageManager": "npm@11.21.2",
+  "scripts": {
+    "test": "node --test tests/deepseek.test.ts tests/index.test.ts",
+    "test:live": "node tests/live.ts --live",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
   "exports": {
     ".": "./index.ts"
   },
@@ -38,5 +44,11 @@
     "@opencode/plugin": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@types/json-schema": "7.0.15",
+    "@types/node": "24.19.5",
+    "typescript": "6.0.3"
   }
 }

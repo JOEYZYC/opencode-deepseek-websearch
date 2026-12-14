@@ -1,5 +1,31 @@
 const BASE_URL = "https://api.deepseek.com"
 
+export interface Limits {
+  timeoutMs: number
+  maxSnippetChars: number
+  maxSummaryChars: number
+  maxSearchChars: number
+  maxFetchChars: number
+}
+
+export function limits(options: Partial<Limits> = {}): Limits {
+  function integer(name: keyof Limits, fallback: number, max: number, min = 1) {
+    const value = options[name]
+    if (value === undefined) return fallback
+    if (!Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`[deepseek.web] ${name} must be an integer from ${min} to ${max}`)
+    }
+    return value
+  }
+  return {
+    timeoutMs: integer("timeoutMs", 30_000, 120_000),
+    maxSnippetChars: integer("maxSnippetChars", 300, 10_000),
+    maxSummaryChars: integer("maxSummaryChars", 1200, 10_000),
+    maxSearchChars: integer("maxSearchChars", 12_000, 100_000),
+    maxFetchChars: integer("maxFetchChars", 30_000, 200_000, 16),
+  }
+}
+
 export interface SearchHit {
   url: string
   title: string
@@ -8,21 +34,100 @@ export interface SearchHit {
   date: string | null
 }
 
-async function call(key: string, path: string, body: unknown, signal?: AbortSignal) {
-  const response = await fetch(`${BASE_URL}${path}`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${key}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify(body),
-    signal,
-  })
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "")
-    throw new Error(`DeepSeek ${path} failed: HTTP ${response.status} ${detail.slice(0, 300)}`)
+type Operation = "search" | "fetch"
+
+function httpHint(op: Operation, status: number) {
+  switch (status) {
+    case 400: return "check the request parameters"
+    case 401: return "check API authentication"
+    case 402: return "check account balance"
+    case 403: return op === "fetch" ? "access denied by policy" : "access forbidden"
+    case 404: return op === "fetch" ? "no usable page content" : "not found"
+    case 408: return "request timed out"
+    case 413: return "request too large"
+    case 429: return "rate limited; try later"
+    case 504: return "gateway timed out"
+    default: return status >= 500 ? "service failure; try later" : "request failed"
   }
-  return response.json() as Promise<any>
+}
+
+async function call(key: string, op: Operation, body: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+  const controller = new AbortController()
+  const cancel = () => controller.abort()
+  if (signal?.aborted) throw new DOMException(`DeepSeek ${op} cancelled`, "AbortError")
+  signal?.addEventListener("abort", cancel, { once: true })
+  const timer = setTimeout(() => controller.abort(new DOMException("Timeout", "TimeoutError")), timeoutMs)
+  function checkAbort() {
+    if (!controller.signal.aborted) return
+    if (controller.signal.reason.name === "TimeoutError") {
+      throw new DOMException(`DeepSeek ${op} timed out`, "TimeoutError")
+    }
+    throw new DOMException(`DeepSeek ${op} cancelled`, "AbortError")
+  }
+
+  try {
+    let response: Response
+    try {
+      response = await fetch(`${BASE_URL}/v1/tools/${op}`, {
+        method: "POST",
+        redirect: "error",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+    } catch {
+      checkAbort()
+      throw new Error(`DeepSeek ${op}: network failure`)
+    }
+    checkAbort()
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
+      throw new Error(`DeepSeek ${op}: HTTP ${response.status}: ${httpHint(op, response.status)}`)
+    }
+    let data: unknown
+    try {
+      data = await response.json()
+    } catch (error) {
+      checkAbort()
+      const failure = error instanceof SyntaxError ? "invalid JSON response" : "network failure reading response"
+      throw new Error(`DeepSeek ${op}: ${failure}`)
+    }
+    checkAbort()
+    return data
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", cancel)
+  }
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+function validUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 16384 || [...value].length > 8192 ||
+      !value.isWellFormed() || /[\s\\\u0000-\u001f\u007f]/u.test(value)) return false
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1]
+  if (!authority || authority.includes("@")) return false
+  try {
+    return !!new URL(value).hostname
+  } catch {
+    return false
+  }
+}
+
+function text(value: unknown) {
+  return typeof value === "string" ? value.toWellFormed() : ""
+}
+
+// Only iterate through the needed prefix, even for very large page bodies.
+export function clip(value: string, max: number) {
+  const prefix: string[] = []
+  for (const point of value) {
+    if (prefix.length === max) return prefix.slice(0, -1).join("") + "…"
+    prefix.push(point)
+  }
+  return value
 }
 
 export function clampCount(value: unknown) {
@@ -35,22 +140,45 @@ export async function search(
   query: string,
   count: number,
   signal?: AbortSignal,
+  config = limits(),
 ): Promise<SearchHit[]> {
-  const data = await call(key, "/v1/tools/search", { query, count, need_content: false }, signal)
-  const results = Array.isArray(data?.results) ? data.results : []
-  return results.map((item: any) => ({
-    url: item.url,
-    title: item.title || item.url,
-    snippet: String(item.snippet ?? "").slice(0, 300),
-    summary: String(item.summary ?? "").slice(0, 1200),
-    date: item.date ?? null,
-  }))
+  const q = typeof query === "string" ? query.trim() : ""
+  if (!q || q.length > 256 || [...q].length > 128 || !q.isWellFormed()) {
+    throw new Error("DeepSeek search: query must contain 1–128 Unicode code points")
+  }
+  const size = clampCount(count)
+  const data = await call(key, "search", { query: q, count: size, need_content: false }, config.timeoutMs, signal)
+  if (!object(data) || data.error != null || !Array.isArray(data.results)) {
+    throw new Error("DeepSeek search: invalid response")
+  }
+  const hits: SearchHit[] = []
+  const urls = new Set<string>()
+  const summaries = new Set<string>()
+  for (const item of data.results) {
+    if (!object(item) || !validUrl(item.url) || urls.has(item.url)) continue
+    urls.add(item.url)
+    const snippet = text(item.snippet).trim()
+    const summary = text(item.summary).trim()
+    const repeated = summaries.has(summary)
+    if (summary) summaries.add(summary)
+    hits.push({
+      url: item.url,
+      title: text(item.title).trim() || item.url,
+      snippet: snippet === summary ? "" : clip(snippet, config.maxSnippetChars),
+      summary: repeated ? "" : clip(summary, config.maxSummaryChars),
+      date: typeof item.date === "string" ? item.date : null,
+    })
+    if (hits.length === size) break
+  }
+  if (data.results.length && !hits.length) throw new Error("DeepSeek search: no usable results in response")
+  return hits
 }
 
-export async function fetchPage(key: string, url: string, signal?: AbortSignal) {
-  const data = await call(key, "/v1/tools/fetch", { url }, signal)
-  return {
-    title: data?.title || url,
-    content: data?.content ?? "",
+export async function fetchPage(key: string, url: unknown, signal?: AbortSignal, config = limits()) {
+  if (!validUrl(url)) throw new Error("DeepSeek fetch: expected an absolute HTTP(S) URL without credentials (max 8192 characters)")
+  const data = await call(key, "fetch", { url }, config.timeoutMs, signal)
+  if (!object(data) || data.error != null || typeof data.content !== "string") {
+    throw new Error("DeepSeek fetch: invalid response")
   }
+  return { title: text(data.title).trim() || url, content: text(data.content) }
 }

@@ -2,154 +2,101 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[DeepSeek's Search and Fetch APIs](https://api-docs.deepseek.com/zh-cn/guides/search) for OpenCode, wired in as a native `websearch` provider and a `deepseek.fetch` tool.
+This unofficial OpenCode v2 plugin registers `deepseek` as a provider for the built-in `websearch` tool and `deepseek.fetch` as a separate tool for reading pages. It calls DeepSeek's standalone APIs, not a model. It does not replace the host's fetch tool.
 
-![license](https://img.shields.io/badge/license-MIT-blue)
-![OpenCode](https://img.shields.io/badge/OpenCode-v2-000000)
-![plugin API](https://img.shields.io/badge/%40opencode%2Fplugin-%3E%3D2.0.32-6e56cf)
+## Migration: choose your search provider
 
-> Unofficial. Not affiliated with DeepSeek or OpenCode.
+The plugin (`deepseek.web`) **no longer sets the default provider**. If you relied on that behavior, including with directory auto-loading, merge `"provider": "deepseek"` into your existing `websearch` object and restart OpenCode. Keep other settings. If you already chose DeepSeek, no change is needed. To keep another provider, leave its value intact. Without an explicit choice, OpenCode decides. Registration of `deepseek.fetch` is independent of this choice.
 
-## Why
+## Install and configure v0.2.0
 
-- **Search that any model can use.** Results come back through OpenCode's built-in `websearch` tool, so you don't need a DeepSeek model to get DeepSeek results.
-- **Read the source, not just the snippet.** `deepseek.fetch` returns the full page as Markdown with its title.
-- **Small by default.** 8 results per query, snippets capped at 300 characters, summaries at 1200. Searching shouldn't cost you half a context window.
-- **No SDK, no build step.** Plain TypeScript that OpenCode loads directly.
-
-## Requirements
-
-- OpenCode v2 (plugin API `@opencode/plugin` >= 2.0.32)
-- A DeepSeek API key with access to the `/v1/tools/*` endpoints
-
-## Install
-
-Clone the repo somewhere stable:
+Clone the tag into a stable location outside any auto-loaded plugin directory:
 
 ```bash
-git clone https://github.com/JOEYZYC/opencode-deepseek-websearch.git
+git clone --branch v0.2.0 https://github.com/JOEYZYC/opencode-deepseek-websearch.git
 ```
 
-Point OpenCode at the directory and make DeepSeek the default search provider:
+Use a DeepSeek API key with access to the tools endpoints. The package declares `@opencode/plugin >=2.0.32`; development uses `2.5.1`. Check your host version's configuration schema. Example `opencode.jsonc` for a local checkout:
 
-```jsonc
-// opencode.jsonc
+```json
 {
   "plugins": [
     {
       "package": "/absolute/path/to/opencode-deepseek-websearch",
-      "options": { "apiKeyFile": "/absolute/path/to/deepseek.key" }
+      "options": { "count": 8, "timeoutMs": 30000 }
     }
   ],
   "websearch": { "provider": "deepseek" }
 }
 ```
 
-`apiKeyFile` is read verbatim, so use an absolute path. The key is loaded once at startup.
+Replace `package` with the absolute path to the cloned directory. Append the entry to any existing `plugins` list. Do not load the same plugin both explicitly and through auto-loading. Tool visibility and permissions depend on the host.
 
-Or skip the file and use the environment:
+**Directory discovery in OpenCode 2.5.1:** auto-loaded plugins receive empty `options`, so `DEEPSEEK_API_KEY` is required and the plugin uses its defaults. Use explicit configuration as above for `apiKeyFile` or custom limits.
 
-```bash
-DEEPSEEK_API_KEY=sk-...
+Make `DEEPSEEK_API_KEY` available to the OpenCode process. Alternatively, add `"apiKeyFile": "/absolute/path/to/deepseek.key"` to `options`. Setup reads the key once, trimming surrounding whitespace. A nonblank environment value takes precedence; otherwise the plugin reads the UTF-8 file if configured. Without a usable key, setup fails. Restart after changing the key or options.
+
+### `plugins[].options`
+
+| Option | Default | Meaning and accepted values |
+|---|---:|---|
+| `apiKeyFile` | — | Path to a key file; use an absolute path |
+| `count` | 8 | Requested hits; truncate finite numbers toward zero, then clamp to 1–50. Other values use 8. The API default is 10; this plugin sends an explicit count. |
+| `timeoutMs` | 30000 | Milliseconds per request, including reading the body; 1–120000 |
+| `maxSnippetChars` | 300 | Per snippet; 1–10000 |
+| `maxSummaryChars` | 1200 | Per summary; 1–10000 |
+| `maxSearchChars` | 12000 | Combined search `content` across all hits; 1–100000 |
+| `maxFetchChars` | 30000 | Entire Fetch Markdown; 16–200000 |
+
+`timeoutMs` and all `max*Chars` options must be integers in range or setup fails. Text limits count Unicode code points, including any truncation marker (`…`). They do not limit download bytes or guarantee a token count.
+
+## Requests and results
+
+The plugin sends inputs to `https://api.deepseek.com`. Do not submit secrets in queries or URLs, including signed links. Invalid inputs are rejected before sending.
+
+**Search** — `POST /v1/tools/search` sends `{ query, count, need_content: false }`. A string query must contain 1–128 code points after trimming. Longer queries are rejected, not shortened.
+
+- An empty `results` array is valid. Invalid URLs are skipped; a nonempty array with no usable hits is an error. Exact duplicate URLs keep the first hit in response order. Missing titles fall back to the URL. Parseable dates become `time.published` in milliseconds since the Unix epoch; otherwise the field is omitted.
+- After trimming, identical snippet and summary text uses only the summary. Repeated nonempty summaries appear only once across hits. Distinct snippets and summaries are clipped separately and joined with a blank line. That separator counts toward the total search budget; URLs, titles and timestamps do not. Later hits retain their links even if their `content` is empty.
+
+**Fetch** — `deepseek.fetch` sends `POST /v1/tools/fetch` with input such as:
+
+```json
+{ "url": "https://docs.python.org/3/tutorial/introduction.html" }
 ```
 
-The environment variable wins if both are set. Setup fails loudly with a clear message when neither is available.
+Use an absolute HTTP(S) URL with a host, no embedded credentials, whitespace or backslashes, and at most 8192 code points. The plugin sends the original URL. Output is `# <title>`, a blank line and extracted Markdown. The title falls back to the URL. The budget includes the heading, separators and notices; even the title can be shortened. A blank string body produces `No content.`; missing or non-string content is an error.
 
-<details>
-<summary>Alternative: drop-in plugin directory</summary>
+## Failures and cancellation
 
-OpenCode also auto-loads plugins from `~/.config/opencode/plugins/`. Copy `index.ts` and `deepseek.ts` into `plugins/deepseek-web/` to get the same provider without a config entry.
+OpenCode 2.5.1 may replace a specific native `websearch` error with a generic message. When you explicitly select `deepseek`, do not rely on automatic fallback to another provider.
 
-One catch: auto-loaded plugins don't receive `plugins[].options`, so `apiKeyFile` and `count` are unavailable there — set `DEEPSEEK_API_KEY` instead and accept the default count.
+The plugin rejects API redirects, never retries and never switches providers itself. A pre-cancelled call sends nothing. Cancellation during the request or body read raises `AbortError`; the plugin deadline raises `TimeoutError`, whichever fires first.
 
-</details>
+Network failures, invalid JSON, malformed responses and API error envelopes are errors, not empty results. Plugin errors use controlled messages, not raw response bodies, underlying exception text, headers, keys, paths, queries or URLs. Successful results still include source links.
 
-## Usage
-
-Ask for current information. The model calls `websearch` and gets DeepSeek results with URLs:
-
-```
-What changed in the DeepSeek API this month?
-```
-
-To read a specific page:
-
-```
-deepseek.fetch({ "url": "https://api-docs.deepseek.com/zh-cn/guides/search" })
-```
-
-The tool returns `# <title>` followed by the page body as Markdown. In Code Mode it is reachable as `tools.deepseek.fetch`.
-
-### Options
-
-| Option | Type | Default | Meaning |
-|---|---|---|---|
-| `apiKeyFile` | string | — | Absolute path to a file containing the API key |
-| `count` | number | `8` | Search results per query, clamped to 1-50 |
-
-## Restrict it to one agent
-
-The plugin registers its tools globally. To let only a research agent search, deny globally and allow per agent:
-
-```jsonc
-{
-  "permissions": [
-    { "action": "websearch", "resource": "*", "effect": "deny" },
-    { "action": "deepseek_*", "resource": "*", "effect": "deny" }
-  ],
-  "agents": {
-    "res-web": {
-      "permissions": [
-        { "action": "websearch", "resource": "*", "effect": "allow" },
-        { "action": "deepseek_*", "resource": "*", "effect": "allow" }
-      ]
-    }
-  }
-}
-```
-
-The later agent rule overrides the global deny.
-
-## How it works
-
-| Piece | Endpoint | Notes |
-|---|---|---|
-| `websearch` provider `deepseek` | `POST /v1/tools/search` | Sends `{ query, count, need_content: false }`, maps `results[]` to URL / title / snippet / summary / date |
-| `deepseek.fetch` | `POST /v1/tools/fetch` | Sends `{ url }`, returns title plus extracted Markdown |
-
-Non-2xx responses are surfaced as errors with the status and the first 300 characters of the body. There are no retries.
+- **400**: check input. **401**: check authentication. **402**: check balance.
+- **403**: access denied; for Fetch this can be an access policy, not necessarily a key issue. **Fetch 404**: no usable page content.
+- **429**: reduce request frequency. **5xx**: check service availability and try later.
 
 ## Cost and limits
 
-Pricing from the DeepSeek docs (October 2026):
+As of 2026-12-15, the standalone APIs each cost **CNY 5 per 1,000 HTTP 200 requests with results**. Failed requests, empty results and timeouts are not billed under the service's rules. Per-account limits are independent: **Search 100 QPS, Fetch 25 QPS**. Fetch also limits requests by target domain. Check the current [Search and Fetch guide](https://api-docs.deepseek.com/zh-cn/guides/search/) and [pricing](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) before running.
 
-- Search and Fetch: **5 CNY per 1,000 successful requests** each. Failed calls, empty results, and timeouts are not billed.
-- QPS: **5** per account for each endpoint, counted independently. Fetch also rate-limits per target domain.
-- `count` does not change the per-request price.
+## Development and testing
 
-These endpoints are separate from models: any model can use them, and `deepseek-flash` works fine. Only DeepSeek's server-side `web_search` tool in the Responses API is limited to `deepseek-v4-pro`.
+Use Node.js 24 and npm 11.21.2. Install locked dependencies with `npm ci` (may require network access). No build step is needed. With dependencies installed, these checks need neither a key nor API access:
 
-## Troubleshooting
+```bash
+npm run typecheck
+npm test
+```
 
-**`set DEEPSEEK_API_KEY or plugins[].options.apiKeyFile` on startup** — no key was found. Check that the env var is visible to the OpenCode process, or that `apiKeyFile` is absolute and readable. The key is read once, so restart after changing it.
+**Optional paid check:** `npm run test:live` invokes `node tests/live.ts --live`. Only run it with permission to spend. Without the flag or a nonblank `DEEPSEEK_API_KEY`, the script exits 2 with zero requests. It never uses `apiKeyFile`.
 
-**HTTP 401 / 403** — the key lacks access to the tools endpoints.
+Each run attempts five fixed public searches (counts 8, 8, 8, 1, 10) and three fixed documentation URLs, sequentially. It permits only the two API POST endpoints, stops at the first failure and counts failed attempts toward the **eight-request cap**. At the listed rates, that is **at most CNY 0.04 per run**. A local assertion failure does not undo an API charge.
 
-**HTTP 429** — you hit the 5 QPS limit. Calls are not retried; wait or batch your queries.
-
-**Fetch returns little or nothing** — the page has no extractable body. PDFs and Office files are not supported.
-
-## Notes
-
-- Unofficial and experimental. DeepSeek may change `/v1/tools/*`, and OpenCode's plugin API may change between major versions.
-- No telemetry, no proxy, no caching: requests go straight from your machine to `api.deepseek.com`.
-- Fetch swallows the whole page, unlike search results which are trimmed. Long documents will be long.
-
-## Development
-
-There is no build step — OpenCode loads the TypeScript sources directly. Edit `index.ts` or `deepseek.ts`, restart OpenCode, and the new code is live. Point `plugins[].package` at this checkout while developing.
-
-Tests and type checking are not set up yet.
+The script runs real plugin setup with mock host editors. It checks registration, request payloads, sources, nonempty output, structure and default budgets. It prints case status, length and timing plus totals, not page text or credentials. Empty results can fail this check even when valid. Exit 0 means all eight passed; exit 1 indicates failure. It tests neither model behavior nor actual host routing, permissions or display.
 
 ## License
 
