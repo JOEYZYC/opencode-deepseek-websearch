@@ -1,6 +1,6 @@
 {
   "name": "opencode-deepseek-websearch",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "DeepSeek Search provider and Fetch tool for OpenCode",
   "type": "module",
   "packageManager": "npm@11.21.2",
@@ -38,7 +38,7 @@
   },
   "homepage": "https://github.com/JOEYZYC/opencode-deepseek-websearch#readme",
   "peerDependencies": {
-    "@opencode/plugin": ">=2.0.32"
+    "@opencode/plugin": ">=2.0.32 <3"
   },
   "peerDependenciesMeta": {
     "@opencode/plugin": {

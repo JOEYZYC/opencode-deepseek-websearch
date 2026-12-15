@@ -5,15 +5,14 @@ export interface Limits {
   maxSnippetChars: number
   maxSummaryChars: number
   maxSearchChars: number
-  maxFetchChars: number
 }
 
 export function limits(options: Partial<Limits> = {}): Limits {
-  function integer(name: keyof Limits, fallback: number, max: number, min = 1) {
+  function integer(name: keyof Limits, fallback: number, max: number) {
     const value = options[name]
     if (value === undefined) return fallback
-    if (!Number.isInteger(value) || value < min || value > max) {
-      throw new Error(`[deepseek.web] ${name} must be an integer from ${min} to ${max}`)
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      throw new Error(`[deepseek.web] ${name} must be an integer from 1 to ${max}`)
     }
     return value
   }
@@ -22,7 +21,6 @@ export function limits(options: Partial<Limits> = {}): Limits {
     maxSnippetChars: integer("maxSnippetChars", 300, 10_000),
     maxSummaryChars: integer("maxSummaryChars", 1200, 10_000),
     maxSearchChars: integer("maxSearchChars", 12_000, 100_000),
-    maxFetchChars: integer("maxFetchChars", 30_000, 200_000, 16),
   }
 }
 
@@ -48,6 +46,52 @@ function httpHint(op: Operation, status: number) {
     case 429: return "rate limited; try later"
     case 504: return "gateway timed out"
     default: return status >= 500 ? "service failure; try later" : "request failed"
+  }
+}
+
+const maxFetchBytes = 5 * 1024 * 1024
+class FetchTooLarge extends Error {}
+
+// Count decoded JSON bytes, not the compressed transfer size or rendered Markdown.
+export async function readFetchBytes(response: Response, signal: AbortSignal) {
+  const encoding = response.headers.get("content-encoding")?.toLowerCase()
+  const length = response.headers.get("content-length")
+  if ((!encoding || encoding === "identity") && length && /^\d+$/.test(length) && Number(length) > maxFetchBytes) {
+    void response.body?.cancel().catch(() => {})
+    throw new FetchTooLarge()
+  }
+  if (!response.body) return new Uint8Array(0)
+  const reader = response.body.getReader()
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal.addEventListener("abort", cancel, { once: true })
+  try {
+    // Grow one buffer geometrically instead of retaining a list of arbitrary chunks.
+    let bytes = new Uint8Array(0)
+    let size = 0
+    if (signal.aborted) cancel()
+    while (true) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      if (done) return bytes.subarray(0, size)
+      const next = size + value.byteLength
+      if (next > maxFetchBytes) {
+        cancel()
+        throw new FetchTooLarge()
+      }
+      if (next > bytes.length) {
+        const grown = new Uint8Array(Math.min(maxFetchBytes, Math.max(4096, next, bytes.length * 2)))
+        grown.set(bytes)
+        bytes = grown
+      }
+      bytes.set(value, size)
+      size = next
+    }
+  } catch (error) {
+    if (error instanceof FetchTooLarge || signal.aborted) throw error
+    throw new Error("Failed to read Fetch response stream")
+  } finally {
+    signal.removeEventListener("abort", cancel)
+    reader.releaseLock()
   }
 }
 
@@ -79,16 +123,19 @@ async function call(key: string, op: Operation, body: unknown, timeoutMs: number
       checkAbort()
       throw new Error(`DeepSeek ${op}: network failure`)
     }
-    checkAbort()
-    if (!response.ok) {
+    if (controller.signal.aborted || !response.ok) {
       void response.body?.cancel().catch(() => {})
+      checkAbort()
       throw new Error(`DeepSeek ${op}: HTTP ${response.status}: ${httpHint(op, response.status)}`)
     }
     let data: unknown
     try {
-      data = await response.json()
+      data = op === "fetch"
+        ? JSON.parse(new TextDecoder().decode(await readFetchBytes(response, controller.signal)))
+        : await response.json()
     } catch (error) {
       checkAbort()
+      if (error instanceof FetchTooLarge) throw new Error("DeepSeek fetch: JSON response exceeds 5 MiB")
       const failure = error instanceof SyntaxError ? "invalid JSON response" : "network failure reading response"
       throw new Error(`DeepSeek ${op}: ${failure}`)
     }

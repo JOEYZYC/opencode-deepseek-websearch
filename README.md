@@ -1,22 +1,42 @@
 # opencode-deepseek-websearch
 
-**English** | [简体中文](README.zh-CN.md)
+[![Version v1.0.0](https://img.shields.io/badge/version-v1.0.0-blue)](https://github.com/JOEYZYC/opencode-deepseek-websearch/releases/tag/v1.0.0)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/JOEYZYC/opencode-deepseek-websearch/actions/workflows/ci.yml/badge.svg)](https://github.com/JOEYZYC/opencode-deepseek-websearch/actions/workflows/ci.yml)
+
+**English** | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
 
 This unofficial OpenCode v2 plugin registers `deepseek` as a provider for the built-in `websearch` tool and `deepseek.fetch` as a separate tool for reading pages. It calls DeepSeek's standalone APIs, not a model. It does not replace the host's fetch tool.
 
-## Migration: choose your search provider
+## Compatibility and stability
+
+The supported SDK range is `@opencode/plugin >=2.0.32 <3`, based on the plugin interfaces. Runtime checks used OpenCode 2.5.1, where the direct tool appears as `deepseek_fetch`. This does not imply end-to-end testing on every host version.
+
+Starting with **v1.0.0**, the stable 1.x public contract covers the plugin ID `deepseek.web`, the `deepseek` search provider, the documented options and key lookup, and the `deepseek.fetch` registration, `{ url }` input and Markdown output. Under [SemVer](https://semver.org/), breaking changes require a new major version. Host-specific tool names, permissions, previews and storage, and DeepSeek's service behavior are outside this contract.
+
+## Install v1.0.0
+
+For explicit configuration, clone outside OpenCode's auto-loaded plugin directories:
+
+```bash
+git clone --branch v1.0.0 https://github.com/JOEYZYC/opencode-deepseek-websearch.git
+```
+
+### Upgrading from v0.2.0
+
+Search behavior is unchanged. For Fetch:
+
+1. Point the existing plugin entry at the v1.0.0 checkout instead of loading both versions.
+2. Remove `maxFetchChars` from `plugins[].options` and restart OpenCode. The plugin ignores any leftover value. It no longer clips Fetch by character count; the host controls previews via `tool_output`.
+3. Find Fetch in the host's direct tools, not the Code Mode catalog (`codemode: false`). The visible name and applicable permission rules may change. Check permissions for both Fetch and `read`.
+
+### Choose your search provider
 
 The plugin (`deepseek.web`) **no longer sets the default provider**. If you relied on that behavior, including with directory auto-loading, merge `"provider": "deepseek"` into your existing `websearch` object and restart OpenCode. Keep other settings. If you already chose DeepSeek, no change is needed. To keep another provider, leave its value intact. Without an explicit choice, OpenCode decides. Registration of `deepseek.fetch` is independent of this choice.
 
-## Install and configure v0.2.0
+## Configuration
 
-Clone the tag into a stable location outside any auto-loaded plugin directory:
-
-```bash
-git clone --branch v0.2.0 https://github.com/JOEYZYC/opencode-deepseek-websearch.git
-```
-
-Use a DeepSeek API key with access to the tools endpoints. The package declares `@opencode/plugin >=2.0.32`; development uses `2.5.1`. Check your host version's configuration schema. Example `opencode.jsonc` for a local checkout:
+Use a DeepSeek API key with access to the tools endpoints. Check your host version's configuration schema. Example `opencode.jsonc` for a local checkout:
 
 ```json
 {
@@ -30,7 +50,7 @@ Use a DeepSeek API key with access to the tools endpoints. The package declares 
 }
 ```
 
-Replace `package` with the absolute path to the cloned directory. Append the entry to any existing `plugins` list. Do not load the same plugin both explicitly and through auto-loading. Tool visibility and permissions depend on the host.
+Replace `package` with the absolute path to the local checkout. Append the entry to any existing `plugins` list. Do not load the same plugin both explicitly and through auto-loading.
 
 **Directory discovery in OpenCode 2.5.1:** auto-loaded plugins receive empty `options`, so `DEEPSEEK_API_KEY` is required and the plugin uses its defaults. Use explicit configuration as above for `apiKeyFile` or custom limits.
 
@@ -46,9 +66,8 @@ Make `DEEPSEEK_API_KEY` available to the OpenCode process. Alternatively, add `"
 | `maxSnippetChars` | 300 | Per snippet; 1–10000 |
 | `maxSummaryChars` | 1200 | Per summary; 1–10000 |
 | `maxSearchChars` | 12000 | Combined search `content` across all hits; 1–100000 |
-| `maxFetchChars` | 30000 | Entire Fetch Markdown; 16–200000 |
 
-`timeoutMs` and all `max*Chars` options must be integers in range or setup fails. Text limits count Unicode code points, including any truncation marker (`…`). They do not limit download bytes or guarantee a token count.
+`timeoutMs` and the three search limits above must be integers in range or setup fails. Search limits count Unicode code points, including any truncation marker (`…`). They do not limit download bytes or guarantee a token count.
 
 ## Requests and results
 
@@ -65,7 +84,15 @@ The plugin sends inputs to `https://api.deepseek.com`. Do not submit secrets in 
 { "url": "https://docs.python.org/3/tutorial/introduction.html" }
 ```
 
-Use an absolute HTTP(S) URL with a host, no embedded credentials, whitespace or backslashes, and at most 8192 code points. The plugin sends the original URL. Output is `# <title>`, a blank line and extracted Markdown. The title falls back to the URL. The budget includes the heading, separators and notices; even the title can be shortened. A blank string body produces `No content.`; missing or non-string content is an error.
+Use an absolute HTTP(S) URL with a host, no embedded credentials, whitespace or backslashes, and at most 8192 code points. The plugin sends the original URL. Output is `# <title>`, a blank line and the full Markdown returned by DeepSeek, which may not cover the entire source page. The title falls back to the URL. A blank string body produces `No content.`; missing or non-string content is an error.
+
+**Fetch download limit:** The plugin accepts at most **5 MiB (5,242,880 bytes)** for the decompressed Fetch JSON response body, including JSON structure and escapes. Larger responses fail without parsing partial JSON. This is a plugin safeguard, not a DeepSeek limit, a character budget or a preview setting.
+
+### Continue reading a long Fetch result
+
+OpenCode 2.5.1 defaults to a preview of **2,000 lines or 50 KiB (51,200 bytes)**, whichever comes first. The host's `tool_output` settings can change these limits. If either is exceeded, the host may write the full output to disk. The plugin does not save a copy.
+
+If the host reports a successful save, follow its prompt and use `read` on the indicated file with a starting line (`offset`) and line count (`limit`). **Do not call Fetch again** to continue reading. If saving fails (for example, due to low disk space), only the preview may remain. Read permissions and file retention can prevent later access, and `read` may truncate very long individual lines.
 
 ## Failures and cancellation
 
@@ -96,8 +123,8 @@ npm test
 
 Each run attempts five fixed public searches (counts 8, 8, 8, 1, 10) and three fixed documentation URLs, sequentially. It permits only the two API POST endpoints, stops at the first failure and counts failed attempts toward the **eight-request cap**. At the listed rates, that is **at most CNY 0.04 per run**. A local assertion failure does not undo an API charge.
 
-The script runs real plugin setup with mock host editors. It checks registration, request payloads, sources, nonempty output, structure and default budgets. It prints case status, length and timing plus totals, not page text or credentials. Empty results can fail this check even when valid. Exit 0 means all eight passed; exit 1 indicates failure. It tests neither model behavior nor actual host routing, permissions or display.
+The script runs real plugin setup with mock host editors. It checks registration, request payloads, sources, nonempty output, structure and default search budgets. It prints case status, length and timing plus totals, not page text or credentials. Empty results can fail this check even when valid. Exit 0 means all eight passed; exit 1 indicates failure. It does not test model behavior or actual host routing, permissions, previews or continuation via `read`.
 
 ## License
 
-MIT
+[MIT](LICENSE)

@@ -71,7 +71,7 @@ export default Plugin.define({
       editor.add({
         name: "fetch",
         description:
-          "Fetch a web page through DeepSeek and return length-limited Markdown. Use for reading articles, docs or pages found by web search.",
+          "Fetch a web page through DeepSeek as Markdown. For long output, follow the host's instructions to read the saved text.",
         input: {
           type: "object",
           properties: {
@@ -80,18 +80,13 @@ export default Plugin.define({
           required: ["url"],
           additionalProperties: false,
         },
-        options: { namespace: "deepseek" },
+        options: { namespace: "deepseek", codemode: false },
         execute: async (input, context) => {
           const url = (input as { url?: unknown } | null)?.url
           const page = await fetchPage(key, url, context.signal, config)
-          const empty = !page.content.trim()
-          const notice = "No content."
-          // Reserve '# ', two newlines, and either the empty notice or a truncation marker.
-          const titleLimit = config.maxFetchChars - 4 - (empty ? notice.length : 1)
-          const title = clip(page.title.replace(/[\r\n]+/g, " "), titleLimit)
-          const heading = `# ${title}\n\n`
-          const body = empty ? notice : clip(page.content, config.maxFetchChars - [...heading].length)
-          return { content: heading + body }
+          const title = page.title.replace(/[\r\n]+/g, " ")
+          const body = page.content.trim() ? page.content : "No content."
+          return { content: `# ${title}\n\n${body}` }
         },
       })
     })

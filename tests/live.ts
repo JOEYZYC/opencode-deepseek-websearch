@@ -1,6 +1,7 @@
 // Node 24: node tests/live.ts --live (requires DEEPSEEK_API_KEY; up to 8 billable POSTs).
 import { isDeepStrictEqual } from "node:util"
 import plugin from "../index.ts"
+import { readFetchBytes } from "../deepseek.ts"
 
 const cases = [
   { query: "中国国家博物馆 开放时间", count: 8 },
@@ -17,7 +18,7 @@ type Context = Parameters<typeof plugin.setup>[0]
 type Hit = { url: string; title: string; content: string; time: { published?: number } }
 type Entry<Input, Output> = { execute(input: Input, ctx: { signal: AbortSignal }): Promise<Output> }
 type Provider = Entry<{ query: string }, Hit[]> & { id: string }
-type Tool = Entry<{ url: string }, { content: string }> & { options: { namespace: string }; name: string }
+type Tool = Entry<{ url: string }, { content: string }> & { options: { namespace: string; codemode?: boolean }; name: string }
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error("check failed")
@@ -40,6 +41,7 @@ async function setup(count: number) {
   check(providers.length === 1 && providers[0].id === "deepseek")
   check(namespaces.length === 1 && namespaces[0] === "deepseek")
   check(tools.length === 1 && tools[0].options.namespace === "deepseek" && tools[0].name === "fetch")
+  check(tools[0].options.codemode === false)
   return { provider: providers[0], tool: tools[0] }
 }
 
@@ -73,16 +75,22 @@ async function run() {
         requests++
         const response = await send(endpoint, { ...init, redirect: "error" })
         status = response.status
-        check(response.ok)
-        // Compare against the same response, never issue a separate source lookup.
-        const raw = await response.clone().json()
-        check(raw && !raw.error)
-        if (op === "search") {
-          check(Array.isArray(raw.results))
+        if (!response.ok) return response
+        if (op === "fetch") {
+          // Bound the original stream before comparing and replaying the same bytes.
+          check(init.signal)
+          const bytes = await readFetchBytes(response, init.signal)
+          const raw = JSON.parse(new TextDecoder().decode(bytes))
+          check(typeof raw?.content === "string" && raw.content.trim())
+          page = raw.content.toWellFormed()
+          return new Response(bytes, response)
+        }
+        const json = response.json.bind(response)
+        response.json = async () => {
+          const raw = await json()
+          check(raw && !raw.error && Array.isArray(raw.results))
           for (const hit of raw.results) if (typeof hit?.url === "string") sources.add(hit.url)
-        } else {
-          check(typeof raw.content === "string" && raw.content.trim())
-          page = raw.content.trim()
+          return raw
         }
         return response
       }
@@ -96,12 +104,12 @@ async function run() {
           text = searchText(hits, item.count, sources)
         } else {
           text = (await tool.execute(item, ctx)).content
-          check(typeof text === "string" && /^# [^\n]*\S[^\n]*\n\n/.test(text))
-          const body = text.slice(text.indexOf("\n\n") + 2).trim()
-          check(body && body.startsWith(page.slice(0, 64)))
+          const split = text.indexOf("\n\n")
+          check(split > 2 && text.startsWith("# ") && text.slice(2, split).trim() && !text.slice(0, split).includes("\n"))
+          check(page && text.slice(split + 2) === page)
         }
-        chars = [...text].length
-        check(calls === 1 && text.trim() && text.isWellFormed() && chars <= (op === "search" ? 12000 : 30000))
+        for (const _ of text) chars++
+        check(calls === 1 && text.trim() && text.isWellFormed() && (op !== "search" || chars <= 12000))
         passed++
         ok = true
       } catch {

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['2.5.1', '2.0.32']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Use project npm version
+        run: |
+          npm install --global npm@11.21.2 --ignore-scripts --no-audit --no-fund
+          test "npm@$(npm --version)" = "$(node -p "require('./package.json').packageManager")"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test minimum SDK without changing the lockfile
+        if: matrix.sdk == '2.0.32'
+        run: npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund @opencode/plugin@2.0.32
+      - name: Verify installed SDK
+        env:
+          EXPECTED_SDK: ${{ matrix.sdk }}
+        run: |
+          node -e "require('node:assert/strict').equal(require('./node_modules/@opencode/plugin/package.json').version, process.env.EXPECTED_SDK)"
+      - run: npm run typecheck
+      - run: npm test

@@ -125,7 +125,16 @@ for (const op of ["search", "fetch"] as const) {
         t.mock.timers.enable({ apis: ["setTimeout"] })
         const caller = new AbortController()
         let active: AbortSignal | undefined
+        let cancelled = false
+        let stream: ReadableStream<Uint8Array> | undefined
         const calls = network(t, signal => {
+          if (op === "fetch" && phase === "body") {
+            stream = new ReadableStream({
+              pull() { active = signal },
+              cancel() { cancelled = true },
+            })
+            return new Response(stream)
+          }
           const pending = new Promise<never>((_, reject) => {
             signal.addEventListener("abort", () => reject(signal.reason), { once: true })
           })
@@ -149,7 +158,15 @@ for (const op of ["search", "fetch"] as const) {
         t.mock.timers.tick(1)
         assert.ok(active.aborted)
         if (first === "timeout") caller.abort(new Error("PRIVATE-late"))
+        if (stream) {
+          await setImmediate()
+          assert.ok(cancelled, "abort must cancel a pending stream read")
+        }
         const error = await result
+        if (stream) {
+          assert.equal(stream.locked, false)
+          assert.equal(getEventListeners(active, "abort").length, 0)
+        }
         safe(error)
         assert.ok(error instanceof Error)
         if (first === "caller") assert.equal(error.name, "AbortError")
@@ -158,6 +175,25 @@ for (const op of ["search", "fetch"] as const) {
         assert.equal(getEventListeners(caller.signal, "abort").length, 0)
       })
     }
+  }
+
+  for (const status of [500, 200]) {
+    const scenario = status === 500 ? "HTTP 500" : "late HTTP 200 after cancellation"
+    test(`${op} cancels the unread body exactly once on ${scenario}`, async t => {
+      const caller = new AbortController()
+      const response = Response.json(valid, { status })
+      const cancel = t.mock.method(response.body!, "cancel")
+      const pending = Promise.withResolvers<Response>()
+      const calls = network(t, () => pending.promise)
+      const result = run(caller.signal)
+      assert.equal(calls.length, 1)
+      if (status === 200) caller.abort()
+      pending.resolve(response)
+      if (status === 200) await assert.rejects(result, { name: "AbortError" })
+      else await assert.rejects(result, /HTTP 500/)
+      assert.equal(cancel.mock.callCount(), 1)
+      assert.equal(calls.length, 1)
+    })
   }
 
   for (const status of [200, 500]) {
@@ -177,3 +213,73 @@ for (const op of ["search", "fetch"] as const) {
     })
   }
 }
+
+const maxBytes = 5 * 1024 * 1024
+
+test("fetch accepts exactly 5 MiB JSON with split UTF-8 and tiny chunks", async t => {
+  const content = "😀" + "x".repeat(maxBytes - Buffer.byteLength(JSON.stringify({ content: "😀" })))
+  const bytes = Buffer.from(JSON.stringify({ content }))
+  let pos = 0
+  const stream = new ReadableStream({
+    pull(controller) {
+      const end = pos < 8192 ? pos + 1 : bytes.length
+      controller.enqueue(bytes.subarray(pos, end))
+      pos = end
+      if (pos === bytes.length) controller.close()
+    },
+  })
+  network(t, () => new Response(stream, { headers: { "Content-Length": String(maxBytes) } }))
+  assert.ok((await fetchPage(key, url)).content === content)
+  assert.equal(stream.locked, false)
+})
+
+for (const [kind, headers] of [
+  ["missing", {}], ["understated", { "Content-Length": "1" }],
+  ["decoded", { "Content-Encoding": "gzip", "Content-Length": "1000" }],
+] as const) {
+  test(`fetch rejects actual 5 MiB + 1 before JSON parsing (${kind})`, async t => {
+    const safe = capture(t)
+    let cancelled = false
+    let reads = 0
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (++reads > 2) return controller.error(new Error("PRIVATE-overread"))
+        controller.enqueue(new Uint8Array(reads === 1 ? maxBytes : 1))
+      },
+      cancel() { cancelled = true; throw new Error("PRIVATE-cleanup") },
+    }, { highWaterMark: 0 })
+    const calls = network(t, () => new Response(stream, { headers }))
+    await assert.rejects(fetchPage(key, url), e => safe(e) && /5 MiB/.test(String(e)))
+    assert.equal(calls.length, 1)
+    assert.equal(reads, 2)
+    assert.ok(cancelled)
+    assert.equal(stream.locked, false)
+  })
+}
+
+test("fetch rejects oversized identity length before reading and cancels body", async t => {
+  let cancelled = false
+  const stream = new ReadableStream({
+    pull(controller) { controller.error(new Error("unexpected read")) },
+    cancel() { cancelled = true },
+  }, { highWaterMark: 0 })
+  network(t, () => new Response(stream, { headers: { "Content-Length": String(maxBytes + 1) } }))
+  await assert.rejects(fetchPage(key, url), /5 MiB/)
+  assert.ok(cancelled)
+  assert.equal(stream.locked, false)
+})
+
+test("fetch ignores encoded length when decoded JSON fits", async t => {
+  network(t, () => Response.json({ content: "ok" }, {
+    headers: { "Content-Encoding": "gzip", "Content-Length": String(maxBytes + 1) },
+  }))
+  assert.equal((await fetchPage(key, url)).content, "ok")
+})
+
+test("fetch distinguishes stream SyntaxError from malformed JSON", async t => {
+  const safe = capture(t)
+  const stream = new ReadableStream({ start(controller) { controller.error(new SyntaxError("PRIVATE-stream")) } })
+  network(t, () => new Response(stream))
+  await assert.rejects(fetchPage(key, url), e => safe(e) && /network/i.test(String(e)))
+  assert.equal(stream.locked, false)
+})

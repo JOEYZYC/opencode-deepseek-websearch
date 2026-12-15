@@ -11,7 +11,7 @@ type Entry<Input, Output> = {
   execute(input: Input, ctx: { signal: AbortSignal }): Promise<Output>
 }
 type Provider = Entry<{ query: string }, Result[]> & { id: string }
-type Tool = Entry<{ url: unknown }, { content: string }> & { name: string; options: { namespace: string } }
+type Tool = Entry<{ url: unknown }, { content: string }> & { name: string; options: { namespace: string; codemode?: boolean } }
 
 function host(t: TestContext, envKey = key, fileKey = "PRIVATE-file-key") {
   const env = process.env
@@ -58,6 +58,7 @@ test("register only deepseek search and deepseek.fetch", async t => {
   assert.deepEqual(h.providers.map(p => p.id), ["deepseek"])
   assert.deepEqual(h.namespaces, ["deepseek"])
   assert.deepEqual(h.tools.map(p => `${p.options.namespace}.${p.name}`), ["deepseek.fetch"])
+  assert.equal(h.tools[0].options.codemode, false)
 })
 
 test("leave configured and implicit host defaults untouched", async t => {
@@ -144,13 +145,12 @@ test("empty body is distinct from missing body", async t => {
   assert.match(content, /empty|no .*content|无.*内容/i)
 })
 
-test("minimum fetch budget keeps empty-body notice even with a long title", async t => {
+test("legacy fetch budget does not clip title or empty-body notice", async t => {
   network(t, () => Response.json({ title: "long title with\nnewlines", content: "  " }))
   const h = host(t)
   await h.setup({ maxFetchChars: 16 })
   const { content } = await h.fetch()
-  budget(content, 16)
-  assert.match(content, /^# .+\n\nNo content\.$/)
+  assert.equal(content, "# long title with newlines\n\nNo content.")
 })
 
 test("deduplicate matching URLs, keeping first source and order", async t => {
@@ -206,18 +206,29 @@ test("fetch Markdown exactly at 30000 code points is unchanged", async t => {
   assert.ok((await h.fetch()).content === `# Page\n\n${content}`)
 })
 
-test("fetch Markdown at most 30000 code points including heading and notice", async t => {
-  network(t, () => Response.json({ title: "Page", content: "😀".repeat(30001) }))
+test("direct fetch returns complete Markdown with no truncation metadata or second request", async t => {
+  const title = "中".repeat(30001)
+  const content = "😀".repeat(30001) + "\nTAIL\n"
+  const calls = network(t, () => Response.json({ title, content }))
   const h = host(t)
   await h.setup()
-  const { content } = await h.fetch()
-  assert.ok(content.startsWith("# Page\n\n😀"))
-  budget(content, 30000)
+  const result = await h.fetch()
+  assert.deepEqual(Object.keys(result), ["content"])
+  assert.ok(result.content === `# ${title}\n\n${content}`)
+  assert.equal(calls.length, 1)
+})
+
+test("ignored obsolete maxFetchChars cannot prevent search or fetch", async t => {
+  const h = host(t)
+  await h.setup({ maxFetchChars: "invalid" })
+  network(t, () => Response.json({ results: [], content: "body" }))
+  assert.deepEqual(await h.search(), [])
+  assert.equal((await h.fetch()).content, `# ${url}\n\nbody`)
 })
 
 const ranges = {
   timeoutMs: [1, 120000], maxSnippetChars: [1, 10000], maxSummaryChars: [1, 10000],
-  maxSearchChars: [1, 100000], maxFetchChars: [16, 200000],
+  maxSearchChars: [1, 100000],
 }
 
 for (const [name, [min, max]] of Object.entries(ranges)) {
@@ -240,8 +251,7 @@ for (const side of [0, 1]) {
     const page = await h.fetch()
     if (side === 0) {
       budget(hit.content, 1)
-      budget(page.content, 16)
-      assert.match(page.content, /^# .+\n\n./)
+      assert.equal(page.content, `# ${text}\n\n${text}`)
     } else {
       assert.equal(hit.content, text)
       assert.equal(page.content, `# ${text}\n\n${text}`)
@@ -270,6 +280,12 @@ for (const op of ["search", "fetch"] as const) {
     t.mock.timers.enable({ apis: ["setTimeout"] })
     let active: AbortSignal | undefined
     network(t, signal => {
+      if (op === "fetch") return new Response(new ReadableStream({
+        start(controller) {
+          active = signal
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true })
+        },
+      }))
       const response = Response.json({})
       response.json = response.text = () => new Promise<never>((_, reject) => {
         active = signal
